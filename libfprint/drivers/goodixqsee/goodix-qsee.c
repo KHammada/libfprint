@@ -326,7 +326,8 @@ capture_operation (FpiDeviceGoodixQsee *self, gboolean enrolling,
       int wait, drain;
       if (g_cancellable_is_cancelled (cancellable))
         { g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation cancelled"); goto out; }
-      wait = goodix_qsee_sensor_wait_irq (&self->sensor, redwood ? 100 : 250);
+      wait = goodix_qsee_sensor_wait_irq (&self->sensor,
+                                        resend ? 0 : redwood ? 100 : 250);
       if (wait < 0) { g_propagate_error (error, io_error ("waiting for Goodix IRQ")); goto out; }
       if (!wait && !redwood) continue;
       for (drain = 0; drain < (redwood ? 1 : IRQ_MAX_DRAIN); drain++)
