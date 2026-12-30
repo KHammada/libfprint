@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
+#include "goodix-qsee-proto.h"
 #include "goodix-qsee-transport.h"
 
 #include <errno.h>
