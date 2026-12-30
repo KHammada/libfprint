@@ -20,6 +20,7 @@
 #define CMD_REMOVE 1013u
 #define CMD_SET_ACTIVE_GROUP 1014u
 #define CMD_ENUMERATE 1015u
+#define CMD_IRQ 1016u
 #define CMD_GET_DEV_INFO 1089u
 #define CMD_AUTHENTICATE_FINISH 1086u
 
@@ -28,7 +29,8 @@
 #define IRQ_IMAGE (1u << 7)
 #define IRQ_FRAME_DONE (1u << 10)
 #define IRQ_MAX_DRAIN 12
-#define ENROLL_STAGES_PROFILE_V1 25
+#define ENROLL_STAGES_DEFAULT 25
+#define OPERATION_FINISHED 9u
 
 enum worker_operation { WORK_OPEN, WORK_CLOSE, WORK_LIST, WORK_DELETE,
                         WORK_ENROLL, WORK_IDENTIFY, WORK_CLEAR };
@@ -64,6 +66,9 @@ static const FpIdEntry id_table[] = {
   { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_MISC,
     .misc_name = "goodix_fp", .misc_compatible = "goodix,gf3626",
     .driver_data = GOODIX_QSEE_PROFILE_V1 },
+  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_MISC,
+    .misc_name = "goodix_fp", .misc_compatible = "goodix,gf3956",
+    .driver_data = GOODIX_QSEE_PROFILE_REDWOOD },
   { .udev_types = 0 }
 };
 
@@ -136,11 +141,13 @@ read_ta_name (FpDevice *device, GError **error)
 static gboolean
 bring_up (FpiDeviceGoodixQsee *self, GError **error)
 {
-  static const struct { guint32 command; gsize size; } sequence[] = {
-    { CMD_DETECT_SENSOR, 520 }, { CMD_INIT, 348 },
-    { CMD_INIT_FINISHED, 104 }, { CMD_GET_DEV_INFO, 5500 },
+  const struct goodix_qsee_profile *p = self->profile;
+  const struct { guint32 command; gsize size; } sequence[] = {
+    { CMD_DETECT_SENSOR, p->detect_size }, { CMD_INIT, p->init_size },
+    { CMD_INIT_FINISHED, p->init_finished_size },
+    { CMD_GET_DEV_INFO, p->dev_info_size },
   };
-  g_autofree guint8 *payload = g_malloc0 (5500);
+  g_autofree guint8 *payload = g_malloc (p->dev_info_size);
   guint i;
 
   for (i = 0; i < G_N_ELEMENTS (sequence); i++)
@@ -156,9 +163,19 @@ bring_up (FpiDeviceGoodixQsee *self, GError **error)
 static gboolean
 set_group (FpiDeviceGoodixQsee *self, guint32 group, GError **error)
 {
-  guint8 payload[104] = {0};
-  memcpy (payload + 100, &group, sizeof (group));
-  return invoke_success (self, CMD_SET_ACTIVE_GROUP, payload, sizeof (payload), error);
+  guint8 payload[GOODIX_QSEE_BODY_MAX];
+  goodix_qsee_build_set_group (self->profile, payload, group);
+  return invoke_success (self, CMD_SET_ACTIVE_GROUP, payload,
+                         self->profile->set_group_size, error);
+}
+
+static gboolean
+authenticate (FpiDeviceGoodixQsee *self, GError **error)
+{
+  guint8 payload[GOODIX_QSEE_BODY_MAX] = {0};
+  memcpy (payload + self->profile->base, &(guint32){GOODIX_QSEE_GROUP_DEFAULT}, 4);
+  return invoke_success (self, CMD_AUTHENTICATE, payload,
+                         self->profile->authenticate_size, error);
 }
 
 static GError *
@@ -219,100 +236,148 @@ queue_progress (FpiDeviceGoodixQsee *self, FpFingerStatusFlags finger_status,
 static void
 cancel_armed (FpiDeviceGoodixQsee *self)
 {
-  guint8 payload[104] = {0};
+  guint8 payload[GOODIX_QSEE_BODY_MAX] = {0};
   guint32 ignored;
-  goodix_qsee_qsee_invoke (&self->qsee, CMD_CANCEL, payload, sizeof (payload), &ignored);
+  goodix_qsee_qsee_invoke (&self->qsee, CMD_CANCEL, payload,
+                           self->profile->cancel_size, &ignored);
 }
 
 static gboolean
-finish_authentication (FpiDeviceGoodixQsee *self, const guint8 *context,
+finish_authentication (FpiDeviceGoodixQsee *self, const guint8 *irq,
+                       const struct goodix_qsee_irq_result *event,
                        GError **error)
 {
-  guint8 payload[124] = {0};
-  guint32 value;
-  memcpy (&value, context + 100, 4); value = GUINT32_TO_BE (value); memcpy (payload + 104, &value, 4);
-  memcpy (&value, context + 104, 4); value = GUINT32_TO_BE (value); memcpy (payload + 108, &value, 4);
-  memcpy (payload + 112, context + 0x4fce4, 4);
-  memcpy (payload + 116, context + 0x4fce8, 4);
-  return invoke_success (self, CMD_AUTHENTICATE_FINISH, payload, sizeof (payload), error);
+  guint8 payload[GOODIX_QSEE_BODY_MAX];
+  goodix_qsee_build_finish (self->profile, payload, irq,
+                            event->group_id, event->finger_id);
+  return invoke_success (self, CMD_AUTHENTICATE_FINISH, payload,
+                         self->profile->finish_size, error);
+}
+
+static gboolean
+start_enroll (FpiDeviceGoodixQsee *self, GError **error)
+{
+  const struct goodix_qsee_profile *p = self->profile;
+  guint8 pre[GOODIX_QSEE_BODY_MAX] = {0};
+  guint8 enroll[GOODIX_QSEE_BODY_MAX], hat[GOODIX_QSEE_HAT_SIZE];
+  guint64 challenge;
+
+  if (!invoke_success (self, CMD_PRE_ENROLL, pre, p->pre_enroll_size, error))
+    return FALSE;
+  memcpy (&challenge, pre + p->challenge, sizeof (challenge));
+  if (!challenge)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                           "PRE_ENROLL returned no challenge");
+      return FALSE;
+    }
+  if (!self->token_provider (challenge, hat, error, self->token_provider_data))
+    return FALSE;
+  /* The redwood HAL cancels between PRE_ENROLL and ENROLL. */
+  if (p->id == GOODIX_QSEE_PROFILE_REDWOOD)
+    cancel_armed (self);
+  goodix_qsee_build_enroll (p, enroll, GOODIX_QSEE_GROUP_DEFAULT, hat);
+  return invoke_success (self, CMD_ENROLL, enroll, p->enroll_size, error);
+}
+
+/* The template is already stored, so failures here only warn. */
+static void
+refresh_after_save (FpiDeviceGoodixQsee *self, guint32 group)
+{
+  const struct goodix_qsee_profile *p = self->profile;
+  g_autoptr(GError) error = NULL;
+  guint8 list[GOODIX_QSEE_BODY_MAX] = {0};
+  guint8 auth_id[GOODIX_QSEE_BODY_MAX] = {0};
+  gboolean ok;
+
+  if (p->id == GOODIX_QSEE_PROFILE_REDWOOD)
+    ok = invoke_success (self, CMD_ENUMERATE, list, p->enumerate_size, &error);
+  else
+    ok = set_group (self, group, &error);
+  if (!ok || !invoke_success (self, CMD_GET_AUTH_ID, auth_id,
+                              p->auth_id_size, &error))
+    fp_warn ("Enrollment saved but auth-id refresh failed: %s", error->message);
 }
 
 static struct interactive_result *
 capture_operation (FpiDeviceGoodixQsee *self, gboolean enrolling,
                    GCancellable *cancellable, GError **error)
 {
-  g_autofree guint8 *irq = g_malloc0 (GOODIX_QSEE_IRQ_SIZE);
+  const struct goodix_qsee_profile *p = self->profile;
+  /* Redwood polls and resends replies; V1 drains after each netlink event. */
+  const gboolean redwood = p->id == GOODIX_QSEE_PROFILE_REDWOOD;
+  const guint32 image_mask = redwood ? IRQ_IMAGE : IRQ_IMAGE | IRQ_FRAME_DONE;
+  g_autofree guint8 *irq = g_malloc0 (p->irq_size);
   struct interactive_result *result = NULL;
-  gint64 deadline = g_get_monotonic_time () + (enrolling ? 120 : 30) * G_TIME_SPAN_SECOND;
-  gboolean armed = FALSE;
+  gint64 deadline = g_get_monotonic_time () +
+                    (enrolling ? p->enroll_seconds : 30) * G_TIME_SPAN_SECOND;
+  gboolean armed = FALSE, resend = FALSE;
+  gint completed = 0;
   guint32 status = 0;
 
   if (!set_group (self, GOODIX_QSEE_GROUP_DEFAULT, error)) return NULL;
-  if (enrolling)
-    {
-      guint8 pre[112] = {0}, enroll[180], hat[GOODIX_QSEE_HAT_SIZE];
-      guint64 challenge;
-      if (!invoke_success (self, CMD_PRE_ENROLL, pre, sizeof (pre), error)) return NULL;
-      memcpy (&challenge, pre + 104, sizeof (challenge));
-      if (!challenge || !self->token_provider (challenge, hat, error, self->token_provider_data) ||
-          !goodix_qsee_build_enroll (enroll, sizeof (enroll), GOODIX_QSEE_GROUP_DEFAULT, hat) ||
-          !invoke_success (self, CMD_ENROLL, enroll, sizeof (enroll), error)) return NULL;
-    }
-  else
-    {
-      guint8 auth[112] = {0};
-      memcpy (auth + 100, &(guint32){GOODIX_QSEE_GROUP_DEFAULT}, 4);
-      if (!invoke_success (self, CMD_AUTHENTICATE, auth, sizeof (auth), error)) return NULL;
-    }
+  if (enrolling ? !start_enroll (self, error) : !authenticate (self, error))
+    return NULL;
   armed = TRUE;
   if (goodix_qsee_sensor_enable_irq (&self->sensor))
     { g_propagate_error (error, io_error ("enabling Goodix IRQ")); goto out; }
-  goodix_qsee_prepare_irq (irq);
   while (g_get_monotonic_time () < deadline)
     {
       int wait, drain;
       if (g_cancellable_is_cancelled (cancellable))
         { g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation cancelled"); goto out; }
-      wait = goodix_qsee_sensor_wait_irq (&self->sensor, 250);
+      wait = goodix_qsee_sensor_wait_irq (&self->sensor, redwood ? 100 : 250);
       if (wait < 0) { g_propagate_error (error, io_error ("waiting for Goodix IRQ")); goto out; }
-      if (!wait) continue;
-      for (drain = 0; drain < IRQ_MAX_DRAIN; drain++)
+      if (!wait && !redwood) continue;
+      for (drain = 0; drain < (redwood ? 1 : IRQ_MAX_DRAIN); drain++)
         {
           struct goodix_qsee_irq_result event;
-          goodix_qsee_prepare_irq (irq);
-          if (!invoke (self, 1016, irq, GOODIX_QSEE_IRQ_SIZE, &status, error)) goto out;
-          goodix_qsee_parse_irq (irq, &event);
-          event.status = status;
+          if (!resend)
+            {
+              if (redwood)
+                memset (irq, 0, p->irq_size);
+              goodix_qsee_prepare_irq (p, irq);
+            }
+          if (!invoke (self, CMD_IRQ, irq, p->irq_size, &status, error)) goto out;
+          goodix_qsee_parse_irq (p, irq, &event);
+          if (!redwood)
+            event.status = status;
+          else if (status == GOODIX_QSEE_TA_DEAD)
+            { g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                   "Goodix trusted application died"); goto out; }
+          else
+            resend = goodix_qsee_irq_resend (p, irq);
           fp_dbg ("IRQ drain %d: mask=0x%08x operation=%u status=%u group=%u finger=%u remaining=%u",
                   drain, event.mask, event.operation, event.status,
                   event.group_id, event.finger_id, event.samples_remaining);
-          if (!event.mask) break;
+          if (!event.mask && !redwood) break;
           if (event.mask & IRQ_FINGER_DOWN)
             queue_progress (self, FP_FINGER_STATUS_PRESENT, -1, NULL);
           if (event.mask & IRQ_FINGER_UP)
             queue_progress (self, FP_FINGER_STATUS_NONE, -1, NULL);
-          if (!(event.mask & (IRQ_IMAGE | IRQ_FRAME_DONE))) continue;
+          if (redwood && !enrolling && event.state == OPERATION_FINISHED &&
+              !(event.mask & IRQ_IMAGE) && !authenticate (self, error))
+            goto out;
+          if (!(event.mask & image_mask)) continue;
+          /* No verdict yet: the resent reply brings the final one. */
+          if (resend) continue;
           if (enrolling)
             {
-              gint completed = CLAMP (ENROLL_STAGES_PROFILE_V1 -
-                                      (gint) event.samples_remaining,
-                                      0, ENROLL_STAGES_PROFILE_V1);
+              /* A rejected redwood sample does not report a usable count. */
+              if (!redwood || !event.status)
+                completed = CLAMP ((gint) p->enroll_stages -
+                                   (gint) event.samples_remaining,
+                                   0, (gint) p->enroll_stages);
               queue_progress (self, FP_FINGER_STATUS_PRESENT, completed,
                               retry_for_status (event.status));
-              if (!event.samples_remaining && event.finger_id)
+              if (!event.samples_remaining && event.finger_id &&
+                  (!redwood || event.state == OPERATION_FINISHED))
                 {
-                  guint8 save[112];
-                  goodix_qsee_build_finger_command (save, sizeof (save), event.group_id, event.finger_id);
-                  if (!invoke_success (self, CMD_SAVE, save, sizeof (save), error)) goto out;
-                  {
-                    g_autoptr(GError) refresh_error = NULL;
-                    guint8 auth_id[112] = {0};
-                    if (!set_group (self, event.group_id, &refresh_error) ||
-                        !invoke_success (self, CMD_GET_AUTH_ID, auth_id,
-                                         sizeof (auth_id), &refresh_error))
-                      fp_warn ("Enrollment saved but auth-id refresh failed: %s",
-                               refresh_error->message);
-                  }
+                  guint8 save[GOODIX_QSEE_BODY_MAX];
+                  goodix_qsee_build_finger_command (p, save, p->save_size,
+                                                    event.group_id, event.finger_id);
+                  if (!invoke_success (self, CMD_SAVE, save, p->save_size, error)) goto out;
+                  refresh_after_save (self, event.group_id);
                   result = g_new0 (struct interactive_result, 1);
                   result->group_id = event.group_id; result->finger_id = event.finger_id;
                   armed = FALSE;
@@ -321,12 +386,27 @@ capture_operation (FpiDeviceGoodixQsee *self, gboolean enrolling,
             }
           else
             {
+              g_autoptr(GError) finish_error = NULL;
               result = g_new0 (struct interactive_result, 1);
               result->status = event.status;
               result->group_id = event.group_id; result->finger_id = event.finger_id;
-              if (!event.status && !finish_authentication (self, irq, error))
-                { g_clear_pointer (&result, g_free); goto out; }
-              armed = FALSE;
+              if (!event.status &&
+                  !finish_authentication (self, irq, &event, &finish_error))
+                {
+                  /* On redwood this only feeds template study; the match stands. */
+                  if (redwood)
+                    {
+                      fp_warn ("%s", finish_error->message);
+                    }
+                  else
+                    {
+                      g_propagate_error (error, g_steal_pointer (&finish_error));
+                      g_clear_pointer (&result, g_free);
+                      goto out;
+                    }
+                }
+              /* The redwood TA stays armed after a verdict, so cancel it. */
+              armed = redwood;
               goto out;
             }
         }
@@ -350,7 +430,6 @@ worker_thread (GTask *task, gpointer object, gpointer task_data,
   switch (work->operation)
     {
     case WORK_OPEN:
-      self->profile = fpi_device_get_driver_data (FP_DEVICE (self));
       if (!self->ta_name)
         self->ta_name = read_ta_name (FP_DEVICE (self), &error);
       if (!self->ta_name) break;
@@ -370,23 +449,25 @@ worker_thread (GTask *task, gpointer object, gpointer task_data,
       return;
     case WORK_LIST:
       {
-        g_autofree guint8 *payload = g_malloc0 (GOODIX_QSEE_ENUMERATE_SIZE);
+        guint8 payload[GOODIX_QSEE_BODY_MAX] = {0};
         struct list_result *result = g_new0 (struct list_result, 1);
         if (!set_group (self, work->group_id, &error) ||
             !invoke_success (self, CMD_ENUMERATE, payload,
-                             GOODIX_QSEE_ENUMERATE_SIZE, &error))
+                             self->profile->enumerate_size, &error))
           { g_free (result); break; }
-        result->count = goodix_qsee_parse_enumerate (payload, result->fingers,
+        result->count = goodix_qsee_parse_enumerate (self->profile, payload, result->fingers,
                                                      &result->count_mismatch);
         g_task_return_pointer (task, result, g_free);
         return;
       }
     case WORK_DELETE:
       {
-        guint8 payload[112];
-        goodix_qsee_build_finger_command (payload, sizeof (payload),
+        guint8 payload[GOODIX_QSEE_BODY_MAX];
+        goodix_qsee_build_finger_command (self->profile, payload,
+                                          self->profile->remove_size,
                                           work->group_id, work->finger_id);
-        if (!invoke_success (self, CMD_REMOVE, payload, sizeof (payload), &error))
+        if (!invoke_success (self, CMD_REMOVE, payload,
+                             self->profile->remove_size, &error))
           break;
         g_task_return_boolean (task, TRUE);
         return;
@@ -402,22 +483,25 @@ worker_thread (GTask *task, gpointer object, gpointer task_data,
       }
     case WORK_CLEAR:
       {
-        guint8 enumerate[GOODIX_QSEE_ENUMERATE_SIZE] = {0};
+        guint8 enumerate[GOODIX_QSEE_BODY_MAX] = {0};
         struct goodix_qsee_finger fingers[GOODIX_QSEE_ENUMERATE_MAX];
         size_t count, i;
         if (!set_group (self, GOODIX_QSEE_GROUP_DEFAULT, &error) ||
-            !invoke_success (self, CMD_ENUMERATE, enumerate, sizeof (enumerate), &error))
+            !invoke_success (self, CMD_ENUMERATE, enumerate,
+                             self->profile->enumerate_size, &error))
           break;
-        count = goodix_qsee_parse_enumerate (enumerate, fingers, NULL);
+        count = goodix_qsee_parse_enumerate (self->profile, enumerate, fingers, NULL);
         for (i = 0; i < count; i++)
           {
-            guint8 remove[112];
+            guint8 remove[GOODIX_QSEE_BODY_MAX];
             if (g_cancellable_is_cancelled (cancellable))
               { g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                                      "Clear storage cancelled"); break; }
-            goodix_qsee_build_finger_command (remove, sizeof (remove),
-                                               fingers[i].group_id, fingers[i].finger_id);
-            if (!invoke_success (self, CMD_REMOVE, remove, sizeof (remove), &error)) break;
+            goodix_qsee_build_finger_command (self->profile, remove,
+                                              self->profile->remove_size,
+                                              fingers[i].group_id, fingers[i].finger_id);
+            if (!invoke_success (self, CMD_REMOVE, remove,
+                                 self->profile->remove_size, &error)) break;
           }
         if (error) break;
         g_task_return_boolean (task, TRUE);
@@ -449,7 +533,7 @@ static FpPrint *
 make_print (FpiDeviceGoodixQsee *self, guint32 group, guint32 finger)
 {
   FpPrint *print = fp_print_new (FP_DEVICE (self));
-  GVariant *data = g_variant_new ("(uuu)", self->profile, group, finger);
+  GVariant *data = g_variant_new ("(uuu)", self->profile->id, group, finger);
   fpi_print_set_type (print, FPI_PRINT_RAW);
   fpi_print_set_device_stored (print, TRUE);
   g_object_set (print, "fpi-data", data, NULL);
@@ -504,7 +588,7 @@ enroll_done (GObject *object, GAsyncResult *async_result, gpointer unused)
   (void) unused;
   if (!result) { fpi_device_enroll_complete (FP_DEVICE (self), NULL, g_steal_pointer (&error)); return; }
   fpi_device_get_enroll_data (FP_DEVICE (self), &print);
-  data = g_variant_new ("(uuu)", self->profile, result->group_id, result->finger_id);
+  data = g_variant_new ("(uuu)", self->profile->id, result->group_id, result->finger_id);
   fpi_print_set_type (print, FPI_PRINT_RAW);
   fpi_print_set_device_stored (print, TRUE);
   g_object_set (print, "fpi-data", data, NULL);
@@ -522,7 +606,9 @@ identify_done (GObject *object, GAsyncResult *async_result, gpointer unused)
   guint i;
   (void) unused;
   if (!result) { fpi_device_identify_complete (FP_DEVICE (self), g_steal_pointer (&error)); return; }
-  if (result->status && result->status != GOODIX_QSEE_MATCH_FAIL_AND_RETRY)
+  if (result->status && result->status != GOODIX_QSEE_MATCH_FAIL_AND_RETRY &&
+      !(self->profile->id == GOODIX_QSEE_PROFILE_REDWOOD &&
+        result->status == GOODIX_QSEE_NOT_MATCH))
     {
       fpi_device_identify_report (FP_DEVICE (self), NULL, NULL,
                                   retry_for_status (result->status));
@@ -537,7 +623,7 @@ identify_done (GObject *object, GAsyncResult *async_result, gpointer unused)
         {
           guint32 profile, group, finger;
           if (parse_print (g_ptr_array_index (gallery, i), &profile, &group, &finger) &&
-              profile == self->profile && group == result->group_id &&
+              profile == self->profile->id && group == result->group_id &&
               finger == result->finger_id)
             { match = g_ptr_array_index (gallery, i); break; }
         }
@@ -560,7 +646,7 @@ goodix_delete (FpDevice *device)
   FpPrint *print = NULL; guint32 profile, group, finger;
   fpi_device_get_delete_data (device, &print);
   if (!parse_print (print, &profile, &group, &finger) ||
-      profile != FPI_DEVICE_GOODIXQSEE (device)->profile)
+      profile != FPI_DEVICE_GOODIXQSEE (device)->profile->id)
     { fpi_device_delete_complete (device, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID)); return; }
   start_worker (FPI_DEVICE_GOODIXQSEE (device), WORK_DELETE, group, finger, delete_done);
 }
@@ -580,10 +666,14 @@ goodix_probe (FpDevice *device)
   g_autoptr(GError) error = NULL;
   g_autofree gchar *device_id = NULL;
 
-  self->profile = fpi_device_get_driver_data (device);
+  self->profile = goodix_qsee_get_profile (fpi_device_get_driver_data (device));
+  g_assert (self->profile);
+  if (self->profile->id == GOODIX_QSEE_PROFILE_REDWOOD)
+    self->token_provider = goodix_qsee_redwood_token;
+  fpi_device_set_nr_enroll_stages (device, self->profile->enroll_stages);
   self->ta_name = read_ta_name (device, &error);
   if (self->ta_name)
-    device_id = g_strdup_printf ("profile-%u:%s", self->profile, self->ta_name);
+    device_id = g_strdup_printf ("profile-%u:%s", self->profile->id, self->ta_name);
   fpi_device_probe_complete (device, device_id, NULL, g_steal_pointer (&error));
 }
 
@@ -614,7 +704,7 @@ fpi_device_goodixqsee_class_init (FpiDeviceGoodixQseeClass *klass)
   device_class->type = FP_DEVICE_TYPE_UDEV;
   device_class->id_table = id_table;
   device_class->scan_type = FP_SCAN_TYPE_PRESS;
-  device_class->nr_enroll_stages = ENROLL_STAGES_PROFILE_V1;
+  device_class->nr_enroll_stages = ENROLL_STAGES_DEFAULT;
   device_class->temp_hot_seconds = -1;
   device_class->open = goodix_open;
   device_class->probe = goodix_probe;

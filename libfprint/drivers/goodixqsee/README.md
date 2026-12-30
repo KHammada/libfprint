@@ -6,6 +6,10 @@ recovered on the `goodix,gf3626` reference platform.  It binds the
 filename is read from the kernel `firmware_name` sysfs attribute, populated by
 the device-tree `firmware-name` property; it is not compiled into the driver.
 
+A second profile binds `goodix,gf3956` (Xiaomi POCO X5 Pro, `redwood`, TA
+`gfred`), which uses different message sizes, offsets and IRQ handling. Its
+enrollment token carries a zero HMAC that `gfred` does not check.
+
 The machine-wide QSEE supplicant must already be running.  This driver opens
 only the non-supplicant QSEE client device (`/dev/teeN`) and never registers
 listener services.

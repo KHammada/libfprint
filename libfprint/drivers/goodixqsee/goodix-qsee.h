@@ -15,7 +15,7 @@ struct _FpiDeviceGoodixQsee
   struct goodix_qsee_sensor sensor;
   struct goodix_qsee_qsee qsee;
   gchar *ta_name;
-  guint profile;
+  const struct goodix_qsee_profile *profile;
   GoodixQseeTokenProvider token_provider;
   gpointer token_provider_data;
 };

@@ -13,3 +13,7 @@ gboolean goodix_qsee_challenge_token (guint64 challenge,
                                       guint8 hat[GOODIX_QSEE_HAT_SIZE],
                                       GError **error,
                                       gpointer user_data);
+gboolean goodix_qsee_redwood_token (guint64 challenge,
+                                    guint8 hat[GOODIX_QSEE_HAT_SIZE],
+                                    GError **error,
+                                    gpointer user_data);
